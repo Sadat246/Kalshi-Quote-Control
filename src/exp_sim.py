@@ -3,7 +3,12 @@
 Maker policies (join best bid/ask, 100 contracts, inventory cap 500):
   baseline       always quote both sides
   random_x       pull each side at random with probability x (no-skill control)
-  <score>_x      pull the ask when the 'up' score is in its top x%, the bid when 'down' is (vol rule: both)
+  <score>_x      pull the ask when the 'up' score is in its top x%, the bid when 'down' is (vol rule: both).
+                 The cutoff is the (1-x) quantile of the score on the VALIDATION dates, so nothing about the
+                 test period is used to set it; pass cutoff='test' for the old in-sample cutoff.
+  rand_<score>_x pull at random with the same per-side pull rate that <score>_x realises on the test dates
+  sticky_n       queue-earning maker: keep the resting order while its price is within n ticks behind the best
+                 instead of re-joining (and going to the back of the queue) every time the best price moves
   fvmaker_th     forum strategy, spot-anchored quoting: step back a side by enough ticks that the quote is at least
                  th beyond the spot-implied fair value (up to 5 ticks); otherwise join
   oracle         pull a side when the realised next-5 s move is >= 1c against it (not tradeable)
@@ -15,7 +20,7 @@ import json, sys
 from pathlib import Path
 import numpy as np, pandas as pd
 from panel import ROOT, RAW
-from sim import simulate
+from sim import simulate, sticky_offsets
 
 OUT = Path(__file__).resolve().parents[1] / "results"
 B = 2000
@@ -51,17 +56,21 @@ def ratio_boot(per_mkt, a, b, idx):
     return [float(np.percentile(diff, 2.5) * 100), float(np.percentile(diff, 97.5) * 100)]
 
 
-def run(queue=2000.0, lat=0.5, fracs=(0.1, 0.3, 0.5), score_names=None, tag="", preds_name="preds_test.parquet", taker=True):
+def run(queue=2000.0, lat=0.5, fracs=(0.1, 0.3, 0.5), score_names=None, tag="", preds_name="preds_test.parquet", taker=True,
+        cutoff="val"):
     panel = pd.read_parquet(ROOT / "panel_lag0.parquet")
     preds = pd.read_parquet(ROOT / preds_name)
     mk_all = pd.read_parquet(RAW / "markets.parquet").set_index("ticker")
     test_t = preds.ticker.unique()
     panel = panel[panel.ticker.isin(test_t)].merge(preds.drop(columns=["date", "y_up5", "y_dn5", "y_dmid5"]), on=["ticker", "k"], how="left")
     score_names = score_names or sorted({c[:-3] for c in preds.columns if c.endswith("_up")})
-    thr = {}
+    cut = pd.read_parquet(ROOT / preds_name.replace("test", "val")) if cutoff == "val" else preds
+    thr = {}; rate = {}
     for s in score_names:
         for side in ("up", "dn"):
-            for x in fracs: thr[(s, side, x)] = preds[f"{s}_{side}"].quantile(1 - x)
+            for x in fracs:
+                thr[(s, side, x)] = cut[f"{s}_{side}"].quantile(1 - x)
+                rate[(s, side, x)] = float((preds[f"{s}_{side}"] >= thr[(s, side, x)]).mean())  # realised on test
     rows = []; taker_rows = []
     for tk, mk in panel.groupby("ticker", sort=False):
         mk = mk.sort_values("k").reset_index(drop=True); T = len(mk)
@@ -75,6 +84,9 @@ def run(queue=2000.0, lat=0.5, fracs=(0.1, 0.3, 0.5), score_names=None, tag="", 
                 pull_a = np.nan_to_num(su, nan=-np.inf) >= thr[(s, "up", x)]
                 pull_b = np.nan_to_num(sd, nan=-np.inf) >= thr[(s, "dn", x)]
                 pol[f"{s}_{x}"] = (z & ~pull_b, z & ~pull_a, None, None)
+                pol[f"rand_{s}_{x}"] = (z & (rng.random(T) >= rate[(s, "dn", x)]), z & (rng.random(T) >= rate[(s, "up", x)]), None, None)
+        for n in (1, 2, 3):
+            pol[f"sticky_{n}"] = (z, z, sticky_offsets(mk.bid.to_numpy(), n, 1, z), sticky_offsets(mk.ask.to_numpy(), n, -1, z))
         for th in (0.0, 0.01, 0.02):
             fv = mk.fv.to_numpy()
             off_a = np.clip(np.ceil(np.round((fv + th - mk.ask.to_numpy()) * 100, 6)), 0, 5)
@@ -102,7 +114,7 @@ def run(queue=2000.0, lat=0.5, fracs=(0.1, 0.3, 0.5), score_names=None, tag="", 
     per = pd.DataFrame(rows)
     keys = [c[:-4] for c in per.columns if c.endswith("_mko")]
     ci, idx = boot(per, keys)
-    res = {"queue": queue, "latency": lat, "n_markets": len(per), "policies": {}}
+    res = {"queue": queue, "latency": lat, "n_markets": len(per), "cutoff_from": cutoff, "policies": {}}
     for k in keys:
         q = per[f"{k}_q"].sum()
         res["policies"][k] = {"contracts": float(q), "mko_c": float(per[f"{k}_mko"].sum() / max(q, 1) * 100),
@@ -110,10 +122,10 @@ def run(queue=2000.0, lat=0.5, fracs=(0.1, 0.3, 0.5), score_names=None, tag="", 
                               "settle_pnl_c": float(per[f"{k}_pnl"].sum() / max(q, 1) * 100),
                               "settle_pnl_usd_total": float(per[f"{k}_pnl"].sum())}
     for k in keys:
-        if k.endswith(tuple(f"_{x}" for x in fracs)) and not k.startswith("random"):
-            x = k.rsplit("_", 1)[1]
-            if f"random_{x}" in keys:
-                res["policies"][k]["vs_random_ci"] = ratio_boot(per, k, f"random_{x}", idx)
+        if k.endswith(tuple(f"_{x}" for x in fracs)) and not k.startswith("rand"):
+            sc, x = k.rsplit("_", 1)
+            res["policies"][k]["pull_rate"] = [rate[(sc, "dn", float(x))], rate[(sc, "up", float(x))]]  # bid side, ask side
+            res["policies"][k]["vs_random_ci"] = ratio_boot(per, k, f"rand_{k}", idx)  # rate-matched random control
         if k != "baseline": res["policies"][k]["vs_baseline_ci"] = ratio_boot(per, k, "baseline", idx)
     if taker:
         tk = pd.DataFrame(taker_rows); res["taker"] = {}
@@ -132,7 +144,7 @@ def run(queue=2000.0, lat=0.5, fracs=(0.1, 0.3, 0.5), score_names=None, tag="", 
 
 if __name__ == "__main__":
     q = float(sys.argv[1]) if len(sys.argv) > 1 else 2000.0; l = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
-    r = run(q, l)
+    r = run(q, l, **({"cutoff": "test", "tag": "_testcut"} if sys.argv[3:] == ["testcut"] else {}))
     for k, v in sorted(r["policies"].items(), key=lambda kv: -kv[1]["mko_c"]):
         print(f"{k:22s} q={v['contracts']:>10.0f} mko={v['mko_c']:+.3f}c ci=[{v['mko_ci'][0]:+.2f},{v['mko_ci'][1]:+.2f}] settle={v['settle_pnl_c']:+.2f}c vsR={v.get('vs_random_ci')}")
     print(json.dumps(r.get("taker"), indent=1))

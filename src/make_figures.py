@@ -69,8 +69,8 @@ def fig_models():
 
 def fig_policies():
     s = J("exp_sim_q2000_l0.5.json")["policies"]
-    keys = [("oracle", "Oracle (perfect 5 s foresight)"), ("rule_vol_0.3", "Volatility rule, pull 30%"),
-            ("gru_spot_0.3", "GRU + spot, pull 30%"), ("gbm_spot_0.3", "Grad. boosting + spot, 30%"), ("rule_gap_0.3", "Spot FV-gap rule, 30%"),
+    keys = [("oracle", "Oracle (perfect 5 s foresight)"), ("rule_vol_0.3", "Volatility rule, 30% cutoff"),
+            ("gru_spot_0.3", "GRU + spot, 30% cutoff"), ("gbm_spot_0.3", "Grad. boosting + spot, 30%"), ("rule_gap_0.3", "Spot FV-gap rule, 30%"),
             ("mlp_kalshi_0.3", "MLP Kalshi-only, 30%"), ("random_0.3", "Random pulls, 30%"), ("fvmaker_0.01", "Forum: quote around spot FV"),
             ("baseline", "Baseline (always quote)")]
     keys = [(k, n) for k, n in keys if k in s]

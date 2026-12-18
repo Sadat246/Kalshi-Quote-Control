@@ -3,7 +3,8 @@
 Split by calendar date (train / validation / test). Feature sets: Kalshi-only vs Kalshi+spot.
 Models: logistic regression, histogram gradient boosting, MLP(64-32), GRU over the last 30 s,
 plus parameter-free rules (spot-FV gap, spot momentum, Kalshi volatility).
-Writes results/exp_models.json and data/preds_test.parquet (test-set scores used by the simulator).
+Writes results/exp_models.json, data/preds_test.parquet (test-set scores used by the simulator) and
+data/preds_val.parquet (validation-set scores, from which the simulator takes its cancel cutoffs).
 """
 import json, sys, time
 from pathlib import Path
@@ -81,9 +82,11 @@ def train_gru(full, rows_tr, rows_va, rows_te, cols):
             bad += 1
             if bad >= 3: break
     net.load_state_dict(best_state); net.eval()
+    def score(x, s):
+        with torch.no_grad(): return torch.sigmoid(torch.cat([net(x[i:i + 8192], s[i:i + 8192]) for i in range(0, len(x), 8192)])).numpy()
     xte, ste, _ = mk(rows_te)
-    with torch.no_grad(): p = torch.sigmoid(torch.cat([net(xte[i:i + 8192], ste[i:i + 8192]) for i in range(0, len(xte), 8192)])).numpy()
-    return p[:, 0], p[:, 1]
+    p = score(xte, ste); pv = score(xva, sva)
+    return p[:, 0], p[:, 1], pv[:, 0], pv[:, 1]
 
 
 def main(panel="panel_lag0.parquet", tag=""):
@@ -96,15 +99,18 @@ def main(panel="panel_lag0.parquet", tag=""):
            "n_markets": {"train": tr.ticker.nunique(), "val": va.ticker.nunique(), "test": te.ticker.nunique()},
            "models": {}}
     preds = te[["ticker", "k", "date", "y_up5", "y_dn5", "y_dmid5"]].copy()
+    pval = va[["ticker", "k", "date", "y_up5", "y_dn5", "y_dmid5"]].copy()  # same scores on the validation dates
     # rules (no fitting): higher score = more likely up
-    rules = {"rule_gap": te.gap, "rule_spot_mom": te.s_ret2, "rule_kalshi_mom": te.k_ret5}
-    for name, sc in rules.items():
-        s = sc.fillna(0).to_numpy()
+    rules = {"rule_gap": "gap", "rule_spot_mom": "s_ret2", "rule_kalshi_mom": "k_ret5"}
+    for name, col in rules.items():
+        s = te[col].fillna(0).to_numpy(); sv = va[col].fillna(0).to_numpy()
         res["models"][name] = {"up_auc": float(roc_auc_score(te.y_up5, s)), "dn_auc": float(roc_auc_score(te.y_dn5, -s))}
         preds[f"{name}_up"] = s; preds[f"{name}_dn"] = -s
+        pval[f"{name}_up"] = sv; pval[f"{name}_dn"] = -sv
     vol = te.k_rv60.fillna(0).to_numpy()
     res["models"]["rule_vol"] = {"up_auc": float(roc_auc_score(te.y_up5, vol)), "dn_auc": float(roc_auc_score(te.y_dn5, vol))}
     preds["rule_vol_up"] = vol; preds["rule_vol_dn"] = vol
+    pval["rule_vol_up"] = pval["rule_vol_dn"] = va.k_rv60.fillna(0).to_numpy()
     fsets = {"kalshi": KALSHI_FEATS, "spot": KALSHI_FEATS + SPOT_FEATS}
     learners = {
         "logit": lambda: make_pipeline(StandardScaler(), LogisticRegression(max_iter=500, C=0.1)),
@@ -114,27 +120,29 @@ def main(panel="panel_lag0.parquet", tag=""):
     }
     sub = tr.sample(min(len(tr), 500_000), random_state=0)
     for fs, cols in fsets.items():
-        Xtr = sub[cols].fillna(0).to_numpy(); Xte = te[cols].fillna(0).to_numpy()
+        Xtr = sub[cols].fillna(0).to_numpy(); Xte = te[cols].fillna(0).to_numpy(); Xva = va[cols].fillna(0).to_numpy()
         for ln, mkm in learners.items():
             t0 = time.time(); out = {}
             for tgt in ("up", "dn"):
                 m = mkm().fit(Xtr, sub[f"y_{tgt}5"]); p = m.predict_proba(Xte)[:, 1]
                 out[tgt] = metrics(te[f"y_{tgt}5"].to_numpy(), p); preds[f"{ln}_{fs}_{tgt}"] = p
+                pval[f"{ln}_{fs}_{tgt}"] = m.predict_proba(Xva)[:, 1]
             res["models"][f"{ln}_{fs}"] = {"up_auc": out["up"]["auc"], "dn_auc": out["dn"]["auc"], "detail": out, "sec": round(time.time() - t0, 1)}
             print(ln, fs, round(out["up"]["auc"], 4), round(out["dn"]["auc"], 4), flush=True)
         seq = [c for c in SEQ_COLS if fs == "spot" or c in ("k_ret1", "sv1", "vol1", "spread")]
-        t0 = time.time(); pu, pdn = train_gru(full, rows["tr"], rows["va"], rows["te"], seq)
+        t0 = time.time(); pu, pdn, pu_va, pdn_va = train_gru(full, rows["tr"], rows["va"], rows["te"], seq)
         res["models"][f"gru_{fs}"] = {"up_auc": float(roc_auc_score(te.y_up5, pu)), "dn_auc": float(roc_auc_score(te.y_dn5, pdn)),
                                      "detail": {"up": metrics(te.y_up5.to_numpy(), pu), "dn": metrics(te.y_dn5.to_numpy(), pdn)},
                                      "sec": round(time.time() - t0, 1)}
         preds[f"gru_{fs}_up"] = pu; preds[f"gru_{fs}_dn"] = pdn
+        pval[f"gru_{fs}_up"] = pu_va; pval[f"gru_{fs}_dn"] = pdn_va
         print("gru", fs, res["models"][f"gru_{fs}"]["up_auc"], res["models"][f"gru_{fs}"]["dn_auc"], flush=True)
     # direction accuracy among rows that actually moved >= 1c
     mv = preds.y_dmid5.abs() >= 0.01
     for k in res["models"]:
         su, sd = preds[f"{k}_up"], preds[f"{k}_dn"]
         res["models"][k]["dir_acc_on_moves"] = float(((su - sd)[mv] > 0).eq(preds.y_dmid5[mv] > 0).mean()) if k != "rule_vol" else None
-    preds.to_parquet(ROOT / f"preds_test{tag}.parquet")
+    preds.to_parquet(ROOT / f"preds_test{tag}.parquet"); pval.to_parquet(ROOT / f"preds_val{tag}.parquet")
     json.dump(res, open(OUT / f"exp_models{tag}.json", "w"), indent=1, default=str)
     print(json.dumps({k: (round(v["up_auc"], 4), round(v["dn_auc"], 4), v.get("dir_acc_on_moves")) for k, v in res["models"].items()}, indent=1))
 

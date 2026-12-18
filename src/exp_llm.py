@@ -86,21 +86,43 @@ def main():
         samp[f"llm_{cond}_dn"] = samp.id.map(lambda i: done.get((cond, i), {}).get("p_down", np.nan))
     cands = ["llm_kalshi", "llm_spot"] + sorted({c[:-3] for c in preds.columns if c.endswith("_up")})
     ok = samp.dropna(subset=["llm_kalshi_up", "llm_spot_up"])
+    ok.to_parquet(OUT / "llm_scored.parquet")
+    score(ok, cands, res)
+
+
+def mean_auc(s, c):
+    return (roc_auc_score(s.y_up5, s[f"{c}_up"]) + roc_auc_score(s.y_dn5, s[f"{c}_dn"])) / 2
+
+
+def score(ok, cands, res):
+    """AUCs on the scored moments, bootstrap CIs, and paired differences against the LLM (same resamples)."""
     res["n_scored"] = len(ok)
     for c in cands:
-        res["scores"][c] = {"up_auc": float(roc_auc_score(ok.y_up5, ok[f"{c}_up"])), "dn_auc": float(roc_auc_score(ok.y_dn5, ok[f"{c}_dn"]))}
-    # bootstrap CI for the two LLM conditions and the best spot model
-    bi = np.random.default_rng(0).integers(0, len(ok), (1000, len(ok)))
+        res["scores"][c] = {"up_auc": float(roc_auc_score(ok.y_up5, ok[f"{c}_up"])), "dn_auc": float(roc_auc_score(ok.y_dn5, ok[f"{c}_dn"])),
+                            "mean_auc": float(mean_auc(ok, c))}
+    bi = np.random.default_rng(0).integers(0, len(ok), (2000, len(ok)))
+    bs = {c: [] for c in cands}
+    for ix in bi:
+        s = ok.iloc[ix]
+        if s.y_up5.nunique() > 1 and s.y_dn5.nunique() > 1:
+            for c in cands: bs[c].append(mean_auc(s, c))
+    bs = {c: np.array(v) for c, v in bs.items()}
     for c in cands:
-        a = []
-        for ix in bi:
-            s = ok.iloc[ix]
-            if s.y_up5.nunique() > 1 and s.y_dn5.nunique() > 1:
-                a.append((roc_auc_score(s.y_up5, s[f"{c}_up"]) + roc_auc_score(s.y_dn5, s[f"{c}_dn"])) / 2)
-        res["scores"][c]["mean_auc_ci"] = [float(np.percentile(a, 2.5)), float(np.percentile(a, 97.5))]
-    ok.to_parquet(OUT / "llm_scored.parquet")
+        res["scores"][c]["mean_auc_ci"] = [float(np.percentile(bs[c], 2.5)), float(np.percentile(bs[c], 97.5))]
+    res["paired_diff"] = {}
+    for a, b in (("gbm_kalshi", "llm_kalshi"), ("gbm_spot", "llm_spot"), ("llm_spot", "llm_kalshi"), ("rule_vol", "llm_kalshi")):
+        d = bs[a] - bs[b]
+        res["paired_diff"][f"{a}_minus_{b}"] = {"diff": float(mean_auc(ok, a) - mean_auc(ok, b)),
+                                                "ci": [float(np.percentile(d, 2.5)), float(np.percentile(d, 97.5))]}
     json.dump(res, open(OUT / "exp_llm.json", "w"), indent=1); print(json.dumps(res, indent=1))
 
 
+def rescore():
+    """Recompute scores and CIs from results/llm_scored.parquet (no raw data and no API calls needed)."""
+    ok = pd.read_parquet(OUT / "llm_scored.parquet"); old = json.load(open(OUT / "exp_llm.json"))
+    cands = sorted({c[:-3] for c in ok.columns if c.endswith("_up")})
+    score(ok, cands, {"model": old["model"], "n": old["n"], "cost_usd_this_run": old["cost_usd_this_run"], "scores": {}})
+
+
 if __name__ == "__main__":
-    main()
+    rescore() if sys.argv[1:] == ["rescore"] else main()

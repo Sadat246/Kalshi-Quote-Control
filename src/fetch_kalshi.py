@@ -1,6 +1,7 @@
 """Download KXBTC15M market metadata and full trade tapes from Kalshi's public REST API.
 
-Usage: python src/fetch_kalshi.py START_DATE END_DATE   (UTC dates, inclusive, YYYY-MM-DD)
+Usage: python src/fetch_kalshi.py START_DATE END_DATE [MAX_PER_DAY]   (UTC dates, inclusive, YYYY-MM-DD)
+MAX_PER_DAY keeps only the first N markets of each day (a small sample for a quick end-to-end run).
 Writes data/raw/markets.parquet and data/raw/kalshi_trades/<ticker>.parquet.
 Resumable: tickers that already have a file are skipped.
 """
@@ -71,6 +72,8 @@ if __name__ == "__main__":
     m["open_time"] = pd.to_datetime(m.open_time, utc=True); m["close_time"] = pd.to_datetime(m.close_time, utc=True)
     m["expiration_value"] = pd.to_numeric(m.expiration_value, errors="coerce")
     m["volume"] = m.volume_fp.astype(float); m = m.drop(columns="volume_fp").sort_values("open_time")
+    if len(sys.argv) > 3: m = m.groupby(m.open_time.dt.date).head(int(sys.argv[3]))
+    (ROOT / "kalshi_trades").mkdir(parents=True, exist_ok=True)
     m.to_parquet(ROOT / "markets.parquet"); print(f"{len(m)} markets", flush=True)
     done = [0]
     def job(t):

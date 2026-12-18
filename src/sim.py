@@ -112,3 +112,24 @@ def simulate(mk, trades, want_b, want_a, off_b=None, off_a=None, lat=0.5, queue=
                       want_b.astype(np.bool_), want_a.astype(np.bool_), off_b, off_a,
                       float(lat), np.full(T, float(queue)) if q_b is None else q_b.astype(float),
                       np.full(T, float(queue)) if q_a is None else q_a.astype(float), float(size), float(cap), float(mk.yes.iloc[0]), int(round(mk_h / dt)), float(dt))
+
+
+def sticky_offsets(best, n, side, active=None):
+    """Offsets (ticks behind the best price) for a maker that keeps its resting order instead of chasing the best.
+
+    A plain joiner re-quotes whenever the best price moves, so it always re-enters at the back of the queue. The
+    sticky maker leaves its order where it is while that price is 0..n ticks behind the best, so when the best
+    comes back the order still has the queue position it earned. It re-joins the best only if its price would be
+    more than n ticks behind, or better than the best (the proxy moved through it), or after `active` was False.
+    best: best bid (side=+1) or best ask (side=-1) per step. Returns an int array for simulate(off_b= / off_a=).
+    """
+    c = np.round(np.asarray(best, float) * 100)
+    off = np.zeros(len(c), np.int64); cur = np.nan
+    for k in range(len(c)):
+        if np.isnan(c[k]) or (active is not None and not active[k]):
+            cur = np.nan; continue
+        d = side * (c[k] - cur)  # ticks our resting price is behind the best
+        if np.isnan(cur) or d < 0 or d > n:
+            cur = c[k]; d = 0
+        off[k] = int(d)
+    return off
